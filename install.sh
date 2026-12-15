@@ -65,9 +65,9 @@ def root(cmd, binary=False):
         raise RuntimeError("Root command failed: " + cmd.split()[0])
     return r.stdout if binary else (r.stdout+r.stderr).decode(errors="replace")
 
-def launch(p,c):
+def launch(p,c,window=False):
     uri = target(c["input"])
-    out = root("am start -a android.intent.action.VIEW -p "+shlex.quote(p)+" -d "+shlex.quote(uri))
+    out = root("am start "+("--windowingMode 5 " if window else "")+"-a android.intent.action.VIEW -p "+shlex.quote(p)+" -d "+shlex.quote(uri))
     if re.search("Error:|Exception|unable to resolve|denied",out,re.I):
         raise RuntimeError("Cannot open link in "+p)
     print(p,"Launch requested; verify server on screen")
@@ -136,7 +136,7 @@ def header():
     if sys.stdout.isatty(): print("\033[2J\033[H",end="")
     if shutil.get_terminal_size().columns>=32:
         print(color(" L    U   U X   X III N   N\n L    U   U  X X   I  NN  N\n L    U   U   X    I  N N N\n L    U   U  X X   I  N  NN\n LLLL  UUU  X   X III N   N"))
-    print(color(" LUXIN MANAGER  /  3.0.1",97))
+    print(color(" LUXIN MANAGER  /  3.0.2",97))
     print(" Root", "?" if ROOT is None else "ON" if ROOT else "OFF"," | Mode",opt.get("mode","Auto"))
     print(color("-"*30))
 
@@ -173,6 +173,19 @@ def watch():
     for c in active.values(): target(c["input"])
     processes()
     due=defaultdict(float)
+    mode=input("1 Join all now | 2 Monitor only | 3 Join all Freeform (beta) > ").strip()
+    if mode not in ("1","2","3"): return
+    window=mode=="3"
+    if mode!="2":
+        for i,(p,c) in enumerate(active.items()):
+            if i: time.sleep(12)
+            print("Opening",p,flush=True)
+            stats[p]+=1
+            try: launch(p,c,window)
+            except ERRORS:
+                print("Not accepted:",p,"Try normal mode 1 or test in menu 6.")
+                continue
+            due[p]=time.monotonic()+opt.get("delay",90)
     failures=defaultdict(int)
     last={}
     good=defaultdict(int)
@@ -196,7 +209,7 @@ def watch():
         for p,c in active.items():
             now=time.monotonic()
             reason=""
-            state="Running"
+            state="Process only"
             if now<due[p]:
                 state=f"Wait {int(due[p]-now)}s"
             elif p not in running:
@@ -213,7 +226,7 @@ def watch():
                 if last.get(p)==reason:
                     stats[p]+=1
                     try:
-                        launch(p,c)
+                        launch(p,c,window)
                         state="Requested"
                     except ERRORS:
                         state="Failed"
@@ -222,11 +235,11 @@ def watch():
                     failures[p]+=1
                     reason=""
                     time.sleep(max(6,wait//3))
-            elif state=="Running":
+            elif state=="Process only":
                 good[p]+=1
                 if good[p]>=6: failures[p]=0
             last[p]=reason
-            print(p, color(state,97 if state=="Running" else 91), "#",stats[p],flush=True)
+            print(p, color(state,97 if state=="Process only" else 91), "#",stats[p],flush=True)
         time.sleep(wait)
 
 def freeform():
@@ -289,6 +302,7 @@ def action(n):
         if n==3 and input("Apply to these apps? [y/N] ").lower()!="y": return
         s=getpass("Place ID / private URL (hidden) > ").strip()
         target(s)
+        print("Accepted:",len(selected),"targets")
         for p in selected: cfg.setdefault(p,{})["input"]=s
     elif n==5:
         if input("Type ALL to clear all app targets or Enter for one > ")=="ALL":
