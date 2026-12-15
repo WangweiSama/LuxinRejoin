@@ -37,7 +37,7 @@ def target(s):
         return target(m[1]) + "&linkCode=" + code("privateServerLinkCode")
     raise ValueError("Unsupported server URL")
 
-ROOT=False
+ROOT=None
 ERRORS=(OSError,RuntimeError,subprocess.TimeoutExpired)
 def probe(cmd):
     try: return root(cmd).strip()
@@ -60,7 +60,7 @@ def processes():
     raise RuntimeError("Process visibility restricted")
 
 def root(cmd, binary=False):
-    r = subprocess.run((["su","-c",cmd] if ROOT else shlex.split(cmd)), capture_output=True,timeout=20)
+    r = subprocess.run((["su","-c",cmd] if ROOT else shlex.split(cmd)), stdin=subprocess.DEVNULL, start_new_session=True, capture_output=True,timeout=20)
     if r.returncode:
         raise RuntimeError("Root command failed: " + cmd.split()[0])
     return r.stdout if binary else (r.stdout+r.stderr).decode(errors="replace")
@@ -136,8 +136,8 @@ def header():
     if sys.stdout.isatty(): print("\033[2J\033[H",end="")
     if shutil.get_terminal_size().columns>=32:
         print(color(" L    U   U X   X III N   N\n L    U   U  X X   I  NN  N\n L    U   U   X    I  N N N\n L    U   U  X X   I  N  NN\n LLLL  UUU  X   X III N   N"))
-    print(color(" LUXIN MANAGER  /  3.0",97))
-    print(" Root", "ON" if ROOT else "OFF"," | Mode",opt.get("mode","Auto"))
+    print(color(" LUXIN MANAGER  /  3.0.1",97))
+    print(" Root", "?" if ROOT is None else "ON" if ROOT else "OFF"," | Mode",opt.get("mode","Auto"))
     print(color("-"*30))
 
 def interval(n):
@@ -353,12 +353,18 @@ def main():
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     for path,d in ((CONF,cfg),(OPT,opt)):
         if path.exists(): d.update(json.loads(path.read_text()))
-    scan()
     while True:
         header()
         for i,title in enumerate(MENU,1): print(color(f"{i:2}"),title)
-        try: action(int(input("Select > ")))
-        except KeyboardInterrupt: continue
+        try:
+            choice=input("Select > ").strip()
+            if not choice: continue
+            n=int(choice)
+            if ROOT is None and n in (1,2,3,4,5,6,9,12):
+                print("Checking Android permissions...",flush=True)
+                scan()
+            action(n)
+        except KeyboardInterrupt: break
         except ImportError: print("Run pkg install python-pillow")
         except (ValueError,KeyError): print("Invalid input. Check selection, ID or link.")
         except ERRORS: print("Operation failed. Check 15 and device permissions.")
@@ -382,7 +388,12 @@ if [[ ${1:-} == update ]]; then
     bash -n "$tmp" && bash "$tmp"
     exit $?
 fi
-python "$PREFIX/bin/luxin.py"
+if [[ -t 0 ]]; then
+    stty sane 2>/dev/null || true
+    trap 'stty sane 2>/dev/null || true' EXIT
+fi
+exec_python="$PREFIX/bin/python"
+"$exec_python" -u "$PREFIX/bin/luxin.py"
 LAUNCH
 chmod 700 "$stage/run"
 mv "$stage/app" "$PREFIX/bin/luxin.py"
