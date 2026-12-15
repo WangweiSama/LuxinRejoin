@@ -136,7 +136,7 @@ def header():
     if sys.stdout.isatty(): print("\033[2J\033[H",end="")
     if shutil.get_terminal_size().columns>=32:
         print(color(" L    U   U X   X III N   N\n L    U   U  X X   I  NN  N\n L    U   U   X    I  N N N\n L    U   U  X X   I  N  NN\n LLLL  UUU  X   X III N   N"))
-    print(color(" LUXIN MANAGER  /  3.0.4",97))
+    print(color(" LUXIN MANAGER  /  3.0.5",97))
     print(" Root", "?" if ROOT is None else "ON" if ROOT else "OFF"," | Mode",opt.get("mode","Auto"))
     print(color("-"*30))
 
@@ -176,60 +176,105 @@ def tiles(names,w,h):
         x,y=i%cols,i//cols
         yield p,(x*w//cols+3,top+int(y*dy)+3,(x+1)*w//cols-3,top+int((y+1)*dy)-3)
 
+def rect(line):
+    match=re.search(r"(?:mBounds|bounds|mDisplayedBounds)=(?:Rect\(|\[)(-?\d+),\s*(-?\d+)(?:\]\[|\s*-\s*)(-?\d+),\s*(-?\d+)[\])] ",line+" ")
+    return tuple(map(int,match.groups())) if match else ()
+
 def taskrows(raw,names):
     found={}
     mode=""
     for line in raw.splitlines():
-        if "Stack id=" in line or "RootTask id=" in line:
+        if re.search(r"(?:RootTask|Stack) id=",line):
             mode="freeform" if "freeform" in line.lower() else ""
-        m=re.search(r"\btaskId=(\d+)\s+([\w.]+)(?:/|\s)",line)
-        if not m or m[2] not in names: continue
-        box=re.search(r"bounds=\[(\d+),(\d+)\]\[(\d+),(\d+)\]",line)
-        found[m[2]]=(int(m[1]),tuple(map(int,box.groups())) if box else (),mode)
+        m=re.search(r"\btaskId=(\d+):?\s+(?:ComponentInfo\{)?([\w.]+)(?:/|\s|$)",line)
+        if m and m[2] in names:
+            found.setdefault(m[2],(int(m[1]),rect(line),mode))
     return found
 
 def activityrows(raw,names):
     found={}
+    bounds={}
+    modes={}
     current=None
     for line in raw.splitlines():
+        if re.match(r"\s*(?:Display |(?:\* )?(?:RootTask|Stack) #)",line): current=None
         m=re.search(r"(?:TaskRecord|Task)\{[^}]*?#(\d+)\b",line)
         if m:
             current=int(m[1])
-            for p in names:
-                if re.search(r"\bA=(?:\d+:)?"+re.escape(p)+r"(?=\s|/|})",line):
-                    found.setdefault(p,(current,(),""))
+            owner=re.search(r"\bA=(?:\d+:)?([\w.]+)",line)
+            if owner and owner[1] in names: found.setdefault(owner[1],current)
         a=re.search(r"ActivityRecord\{[^}]*?\s([\w.]+)/\S+\s+t(\d+)\b",line)
-        if a and a[1] in names: found.setdefault(a[1],(int(a[2]),(),""))
-        if current and "Bounds" in line:
-            b=re.search(r"(?:mBounds=|mLastNonFullscreenBounds=)Rect\((\d+),\s*(\d+)\s*-\s*(\d+),\s*(\d+)\)",line)
-            if b and "mBounds=" in line:
-                for p,(tid,box,_) in found.items():
-                    if tid==current and not box: found[p]=(tid,tuple(map(int,b.groups())),"")
-    return found
+        if a and a[1] in names:
+            current=int(a[2])
+            found.setdefault(a[1],current)
+        if current is not None:
+            if "freeform" in line.lower() and "mode=" in line.lower(): modes[current]="freeform"
+            b=rect(line)
+            if b: bounds.setdefault(current,b)
+    return {p:(t,bounds.get(t,()),modes.get(t,"")) for p,t in found.items()}
 
 def readtasks(names):
-    raw=probe("dumpsys activity activities")
-    found=activityrows(raw,names)
-    if not found: found=taskrows(probe("am stack list"),names)
+    found=taskrows(probe("am stack list"),names)
+    if any(p not in found or not found[p][1] for p in names):
+        for p,row in activityrows(probe("dumpsys activity activities"),names).items():
+            if p not in found or (not found[p][1] and found[p][0]==row[0]): found[p]=row
     return found
 
-def grid(names,attempts):
+def display_size():
+    for cmd in ("dumpsys window displays","dumpsys window"):
+        size=re.search(r"\bcur=(\d+)x(\d+)",probe(cmd))
+        if size: return tuple(map(int,size.groups()))
+
+def floating(b,w,h):
+    if len(b)!=4 or not all(type(n)==int for n in b): return False
+    x,y,r,d=b
+    return 0<=x<r<=w and 0<=y<d<=h and r-x>=80 and d-y>=80 and (r-x<w*.94 or d-y<h*.94)
+
+def remember(active,replace=False):
+    size=display_size()
+    if not size or not ROOT or not active:
+        print("Need root, screen dimensions and configured targets.")
+        return False
+    w,h=size
+    key=f"{w}x{h}"
+    layouts=opt.setdefault("layouts",{})
+    saved=layouts.setdefault(key,{})
+    if replace or any(p not in saved for p in active):
+        tasks=readtasks(active)
+        for p in active:
+            b=tasks.get(p,(None,(),""))[1]
+            if floating(b,w,h) and (replace or p not in saved):
+                saved[p]=list(b)
+                print(p,"Saved",b)
+        write(OPT,opt)
+    missing=[p for p in active if not floating(saved.get(p,[]),w,h)]
+    print("Taskbar",key,"saved",len(active)-len(missing),"/",len(active))
+    if missing: print("Open floating windows via Taskbar, then use 19:",*missing)
+    return not missing
+
+def grid(names,attempts,restore=False):
     tasks=readtasks(names)
     if not tasks:
-        print("Grid: no matching Android tasks. Keep Taskbar enabled.")
+        print("No matching tasks. Check Taskbar.")
         return
-    size=re.search(r"\bcur=(\d+)x(\d+)",probe("dumpsys window displays"))
-    if not size:
-        size=re.search(r"\bcur=(\d+)x(\d+)",probe("dumpsys window"))
+    size=display_size()
     if not size:
         print("Grid: display size unavailable")
         return
-    w,h=map(int,size.groups())
+    w,h=size
     changed=[]
-    for p,box in tiles(names,w,h):
+    boxes=tiles(names,w,h)
+    if restore:
+        saved=opt.get("layouts",{}).get(f"{w}x{h}",{})
+        boxes=[(p,tuple(saved[p])) for p in names if floating(saved.get(p,[]),w,h)]
+        if not boxes: print("No layout for this orientation. Use 19.")
+    for p,box in boxes:
         if p not in tasks: continue
         tid,old,mode=tasks[p]
         if old and max(abs(a-b) for a,b in zip(old,box))<=8: continue
+        if restore and not old:
+            print(p,"Cannot verify current size. Skipping.")
+            continue
         key=(p,tid,w,h)
         if attempts[key]>time.monotonic(): continue
         attempts[key]=time.monotonic()+80
@@ -253,11 +298,13 @@ def watch():
     for c in active.values(): target(c["input"])
     processes()
     due=defaultdict(float)
-    mode=input("1 Join all now | 2 Monitor only | 3 Join + grid | 4 Grid only > ").strip()
-    if mode not in ("1","2","3","4"): return
-    window=mode in ("3","4")
+    mode=input("1 Join all now | 2 Monitor only | 3 Join + grid | 4 Grid monitor\n5 Taskbar: remember + monitor | 6 Join + restore > ").strip()
+    if mode not in ("1","2","3","4","5","6"): return
+    restore=mode in ("5","6")
+    if restore and not remember(active): return
+    window=mode in ("3","4","5","6")
     attempts=defaultdict(int)
-    if mode in ("1","3"):
+    if mode in ("1","3","6"):
         for i,(p,c) in enumerate(active.items()):
             if i and not window: time.sleep(12)
             print("Opening",p,flush=True)
@@ -268,7 +315,7 @@ def watch():
                 continue
             if window:
                 time.sleep(5)
-                grid(active,attempts)
+                grid(active,attempts,restore)
                 time.sleep(12)
             due[p]=time.monotonic()+opt.get("delay",90)
     failures=defaultdict(int)
@@ -279,7 +326,7 @@ def watch():
         wait=interval(len(active))
         header()
         print("Checks every",wait,"s + launch time | Ctrl+C: menu")
-        if window: grid(active,attempts)
+        if window: grid(active,attempts,restore)
         if notice: print(notice)
         try: running=processes()
         except ERRORS:
@@ -315,7 +362,7 @@ def watch():
                         launch(p,c,window)
                         if window:
                             time.sleep(6)
-                            grid(active,attempts)
+                            grid(active,attempts,restore)
                         state="Requested"
                     except ERRORS:
                         state="Failed"
@@ -375,7 +422,7 @@ def learn():
     if max(pixels)-min(pixels)<50: raise ValueError("Include text")
     cfg[p]["ref"]=dict(size=list(im.size),box=box,pixels=pixels)
 
-MENU=["Start Auto Rejoin","User ID labels","Same game / server","Individual target","Clear settings","List / Test launch","Detect Roblox","Performance","Freeform settings","Discord webhook","Restart on crash","Disconnect image","Retry delay","Device information","Diagnostics","Update manager","Restart manager","Exit"]
+MENU=["Start Auto Rejoin","User ID labels","Same game / server","Individual target","Clear settings","List / Test launch","Detect Roblox","Performance","Freeform settings","Discord webhook","Restart on crash","Disconnect image","Retry delay","Device information","Diagnostics","Update manager","Restart manager","Exit","Save current Taskbar layout"]
 
 def action(n):
     if n==1: watch()
@@ -445,7 +492,10 @@ def action(n):
             return
         os.execv(sys.executable,[sys.executable,__file__])
     elif n==18: raise SystemExit
-    else: raise ValueError("Choose 1-18")
+    elif n==19:
+        remember([p for p in names() if p in apps],True)
+        return
+    else: raise ValueError("Choose 1-19")
     write(CONF,cfg)
     write(OPT,opt)
 
@@ -463,7 +513,7 @@ def main():
             choice=input("Select > ").strip()
             if not choice: continue
             n=int(choice)
-            if ROOT is None and n in (1,2,3,4,5,6,9,12):
+            if ROOT is None and n in (1,2,3,4,5,6,9,12,19):
                 print("Checking Android permissions...",flush=True)
                 scan()
             action(n)
