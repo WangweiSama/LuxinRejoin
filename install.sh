@@ -136,7 +136,7 @@ def header():
     if sys.stdout.isatty(): print("\033[2J\033[H",end="")
     if shutil.get_terminal_size().columns>=32:
         print(color(" L    U   U X   X III N   N\n L    U   U  X X   I  NN  N\n L    U   U   X    I  N N N\n L    U   U  X X   I  N  NN\n LLLL  UUU  X   X III N   N"))
-    print(color(" LUXIN MANAGER  /  3.0.3",97))
+    print(color(" LUXIN MANAGER  /  3.0.4",97))
     print(" Root", "?" if ROOT is None else "ON" if ROOT else "OFF"," | Mode",opt.get("mode","Auto"))
     print(color("-"*30))
 
@@ -188,13 +188,39 @@ def taskrows(raw,names):
         found[m[2]]=(int(m[1]),tuple(map(int,box.groups())) if box else (),mode)
     return found
 
+def activityrows(raw,names):
+    found={}
+    current=None
+    for line in raw.splitlines():
+        m=re.search(r"(?:TaskRecord|Task)\{[^}]*?#(\d+)\b",line)
+        if m:
+            current=int(m[1])
+            for p in names:
+                if re.search(r"\bA=(?:\d+:)?"+re.escape(p)+r"(?=\s|/|})",line):
+                    found.setdefault(p,(current,(),""))
+        a=re.search(r"ActivityRecord\{[^}]*?\s([\w.]+)/\S+\s+t(\d+)\b",line)
+        if a and a[1] in names: found.setdefault(a[1],(int(a[2]),(),""))
+        if current and "Bounds" in line:
+            b=re.search(r"(?:mBounds=|mLastNonFullscreenBounds=)Rect\((\d+),\s*(\d+)\s*-\s*(\d+),\s*(\d+)\)",line)
+            if b and "mBounds=" in line:
+                for p,(tid,box,_) in found.items():
+                    if tid==current and not box: found[p]=(tid,tuple(map(int,b.groups())),"")
+    return found
+
+def readtasks(names):
+    raw=probe("dumpsys activity activities")
+    found=activityrows(raw,names)
+    if not found: found=taskrows(probe("am stack list"),names)
+    return found
+
 def grid(names,attempts):
-    raw=probe("am stack list")
-    tasks=taskrows(raw,names)
+    tasks=readtasks(names)
     if not tasks:
         print("Grid: no matching Android tasks. Keep Taskbar enabled.")
         return
     size=re.search(r"\bcur=(\d+)x(\d+)",probe("dumpsys window displays"))
+    if not size:
+        size=re.search(r"\bcur=(\d+)x(\d+)",probe("dumpsys window"))
     if not size:
         print("Grid: display size unavailable")
         return
@@ -205,8 +231,8 @@ def grid(names,attempts):
         tid,old,mode=tasks[p]
         if old and max(abs(a-b) for a,b in zip(old,box))<=8: continue
         key=(p,tid,w,h)
-        if attempts[key]>=2: continue
-        attempts[key]+=1
+        if attempts[key]>time.monotonic(): continue
+        attempts[key]=time.monotonic()+80
         try:
             result=root("am task resize "+str(tid)+" "+" ".join(map(str,box)))
             if re.search("error|exception|unknown|denied",result,re.I): raise RuntimeError()
@@ -214,7 +240,7 @@ def grid(names,attempts):
         except ERRORS: print(p,"Resize unavailable")
     if changed:
         time.sleep(.6)
-        after=taskrows(probe("am stack list"),names)
+        after=readtasks(names)
         for p,tid,box in changed:
             t,b,_=after.get(p,(None,(),None))
             print(p,"Grid OK" if t==tid and b and max(abs(a-c) for a,c in zip(b,box))<=8 else "Grid unconfirmed",b)
@@ -227,11 +253,11 @@ def watch():
     for c in active.values(): target(c["input"])
     processes()
     due=defaultdict(float)
-    mode=input("1 Join all now | 2 Monitor only | 3 Taskbar + grid (beta) > ").strip()
-    if mode not in ("1","2","3"): return
-    window=mode=="3"
+    mode=input("1 Join all now | 2 Monitor only | 3 Join + grid | 4 Grid only > ").strip()
+    if mode not in ("1","2","3","4"): return
+    window=mode in ("3","4")
     attempts=defaultdict(int)
-    if mode!="2":
+    if mode in ("1","3"):
         for i,(p,c) in enumerate(active.items()):
             if i and not window: time.sleep(12)
             print("Opening",p,flush=True)
