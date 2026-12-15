@@ -136,7 +136,7 @@ def header():
     if sys.stdout.isatty(): print("\033[2J\033[H",end="")
     if shutil.get_terminal_size().columns>=32:
         print(color(" L    U   U X   X III N   N\n L    U   U  X X   I  NN  N\n L    U   U   X    I  N N N\n L    U   U  X X   I  N  NN\n LLLL  UUU  X   X III N   N"))
-    print(color(" LUXIN MANAGER  /  3.0.2",97))
+    print(color(" LUXIN MANAGER  /  3.0.3",97))
     print(" Root", "?" if ROOT is None else "ON" if ROOT else "OFF"," | Mode",opt.get("mode","Auto"))
     print(color("-"*30))
 
@@ -165,6 +165,60 @@ def notify(msg):
     try: events.put_nowait((opt["hook"],msg))
     except queue.Full: pass
 
+def tiles(names,w,h):
+    import math
+    cols=math.ceil(math.sqrt(len(names)))
+    rows=math.ceil(len(names)/cols)
+    if h>w: cols,rows=rows,cols
+    top,bot=round(min(w,h)*.05),round(min(w,h)*.15)
+    dy=(h-top-bot)/rows
+    for i,p in enumerate(names):
+        x,y=i%cols,i//cols
+        yield p,(x*w//cols+3,top+int(y*dy)+3,(x+1)*w//cols-3,top+int((y+1)*dy)-3)
+
+def taskrows(raw,names):
+    found={}
+    mode=""
+    for line in raw.splitlines():
+        if "Stack id=" in line or "RootTask id=" in line:
+            mode="freeform" if "freeform" in line.lower() else ""
+        m=re.search(r"\btaskId=(\d+)\s+([\w.]+)(?:/|\s)",line)
+        if not m or m[2] not in names: continue
+        box=re.search(r"bounds=\[(\d+),(\d+)\]\[(\d+),(\d+)\]",line)
+        found[m[2]]=(int(m[1]),tuple(map(int,box.groups())) if box else (),mode)
+    return found
+
+def grid(names,attempts):
+    raw=probe("am stack list")
+    tasks=taskrows(raw,names)
+    if not tasks:
+        print("Grid: no matching Android tasks. Keep Taskbar enabled.")
+        return
+    size=re.search(r"\bcur=(\d+)x(\d+)",probe("dumpsys window displays"))
+    if not size:
+        print("Grid: display size unavailable")
+        return
+    w,h=map(int,size.groups())
+    changed=[]
+    for p,box in tiles(names,w,h):
+        if p not in tasks: continue
+        tid,old,mode=tasks[p]
+        if old and max(abs(a-b) for a,b in zip(old,box))<=8: continue
+        key=(p,tid,w,h)
+        if attempts[key]>=2: continue
+        attempts[key]+=1
+        try:
+            result=root("am task resize "+str(tid)+" "+" ".join(map(str,box)))
+            if re.search("error|exception|unknown|denied",result,re.I): raise RuntimeError()
+            changed.append((p,tid,box))
+        except ERRORS: print(p,"Resize unavailable")
+    if changed:
+        time.sleep(.6)
+        after=taskrows(probe("am stack list"),names)
+        for p,tid,box in changed:
+            t,b,_=after.get(p,(None,(),None))
+            print(p,"Grid OK" if t==tid and b and max(abs(a-c) for a,c in zip(b,box))<=8 else "Grid unconfirmed",b)
+
 def watch():
     active={p:c for p,c in cfg.items() if c.get("input")}
     if not ROOT or not active or not set(active)<=apps:
@@ -173,18 +227,23 @@ def watch():
     for c in active.values(): target(c["input"])
     processes()
     due=defaultdict(float)
-    mode=input("1 Join all now | 2 Monitor only | 3 Join all Freeform (beta) > ").strip()
+    mode=input("1 Join all now | 2 Monitor only | 3 Taskbar + grid (beta) > ").strip()
     if mode not in ("1","2","3"): return
     window=mode=="3"
+    attempts=defaultdict(int)
     if mode!="2":
         for i,(p,c) in enumerate(active.items()):
-            if i: time.sleep(12)
+            if i and not window: time.sleep(12)
             print("Opening",p,flush=True)
             stats[p]+=1
             try: launch(p,c,window)
             except ERRORS:
                 print("Not accepted:",p,"Try normal mode 1 or test in menu 6.")
                 continue
+            if window:
+                time.sleep(5)
+                grid(active,attempts)
+                time.sleep(12)
             due[p]=time.monotonic()+opt.get("delay",90)
     failures=defaultdict(int)
     last={}
@@ -194,6 +253,7 @@ def watch():
         wait=interval(len(active))
         header()
         print("Checks every",wait,"s + launch time | Ctrl+C: menu")
+        if window: grid(active,attempts)
         if notice: print(notice)
         try: running=processes()
         except ERRORS:
@@ -227,6 +287,9 @@ def watch():
                     stats[p]+=1
                     try:
                         launch(p,c,window)
+                        if window:
+                            time.sleep(6)
+                            grid(active,attempts)
                         state="Requested"
                     except ERRORS:
                         state="Failed"
@@ -378,7 +441,7 @@ def main():
                 print("Checking Android permissions...",flush=True)
                 scan()
             action(n)
-        except KeyboardInterrupt: break
+        except KeyboardInterrupt: continue
         except ImportError: print("Run pkg install python-pillow")
         except (ValueError,KeyError): print("Invalid input. Check selection, ID or link.")
         except ERRORS: print("Operation failed. Check 15 and device permissions.")
