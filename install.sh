@@ -136,7 +136,7 @@ def header():
     if sys.stdout.isatty(): print("\033[2J\033[H",end="")
     if shutil.get_terminal_size().columns>=32:
         print(color(" L    U   U X   X III N   N\n L    U   U  X X   I  NN  N\n L    U   U   X    I  N N N\n L    U   U  X X   I  N  NN\n LLLL  UUU  X   X III N   N"))
-    print(color(" LUXIN MANAGER  /  3.0.5",97))
+    print(color(" LUXIN MANAGER  /  3.1.0",97))
     print(" Root", "?" if ROOT is None else "ON" if ROOT else "OFF"," | Mode",opt.get("mode","Auto"))
     print(color("-"*30))
 
@@ -290,6 +290,24 @@ def grid(names,attempts,restore=False):
             t,b,_=after.get(p,(None,(),None))
             print(p,"Grid OK" if t==tid and b and max(abs(a-c) for a,c in zip(b,box))<=8 else "Grid unconfirmed",b)
 
+def schedule(minutes,now):
+    return now+minutes*60 if minutes else float("inf")
+
+def check_images():
+    if not ROOT:
+        print("Root required")
+        return
+    refs={p:c["ref"] for p,c in cfg.items() if "ref" in c}
+    print("Show game windows within 8s. Local test only. No launch or upload.",flush=True)
+    time.sleep(8)
+    im=screen()
+    print("Captured",im.size,"in memory.")
+    if not refs: print("No reference images. Use 12 to learn a dialog.")
+    for p,ref in refs.items():
+        if list(im.size)!=ref["size"]: result="Screen changed"
+        else: result="Dialog matches" if match(im,ref) else "No match"
+        print(p,result)
+
 def watch():
     active={p:c for p,c in cfg.items() if c.get("input")}
     if not ROOT or not active or not set(active)<=apps:
@@ -318,6 +336,9 @@ def watch():
                 grid(active,attempts,restore)
                 time.sleep(12)
             due[p]=time.monotonic()+opt.get("delay",90)
+    minutes=opt.get("timer",0)
+    clock=time.monotonic()
+    timers={p:schedule(minutes,clock) for p in active}
     failures=defaultdict(int)
     last={}
     good=defaultdict(int)
@@ -327,6 +348,7 @@ def watch():
         header()
         print("Checks every",wait,"s + launch time | Ctrl+C: menu")
         if window: grid(active,attempts,restore)
+        if minutes: print("Scheduled join every",minutes,"min | may interrupt play")
         if notice: print(notice)
         try: running=processes()
         except ERRORS:
@@ -353,10 +375,12 @@ def watch():
                     state="Image skipped"
                 elif match(im,c["ref"]):
                     reason="Dialog"
+            if not reason and p in running and now>=due[p] and now>=timers[p]:
+                reason="Timer"
             if reason:
                 good[p]=0
                 state=reason+"?"
-                if last.get(p)==reason:
+                if reason=="Timer" or last.get(p)==reason:
                     stats[p]+=1
                     try:
                         launch(p,c,window)
@@ -367,8 +391,13 @@ def watch():
                     except ERRORS:
                         state="Failed"
                     notify(f"LUXIN | {p} | {reason} | {state} #{stats[p]}")
-                    due[p]=time.monotonic()+min(900,delay*2**min(5,failures[p]))
-                    failures[p]+=1
+                    sent=time.monotonic()
+                    timers[p]=schedule(minutes,sent)
+                    if reason=="Timer":
+                        due[p]=sent+delay
+                    else:
+                        due[p]=sent+min(900,delay*2**min(5,failures[p]))
+                        failures[p]+=1
                     reason=""
                     time.sleep(max(6,wait//3))
             elif state=="Process only":
@@ -422,7 +451,7 @@ def learn():
     if max(pixels)-min(pixels)<50: raise ValueError("Include text")
     cfg[p]["ref"]=dict(size=list(im.size),box=box,pixels=pixels)
 
-MENU=["Start Auto Rejoin","User ID labels","Same game / server","Individual target","Clear settings","List / Test launch","Detect Roblox","Performance","Freeform settings","Discord webhook","Restart on crash","Disconnect image","Retry delay","Device information","Diagnostics","Update manager","Restart manager","Exit","Save current Taskbar layout"]
+MENU=["Start Auto Rejoin","User ID labels","Same game / server","Individual target","Clear settings","List / Test launch","Detect Roblox","Performance","Freeform settings","Discord webhook","Restart on crash","Disconnect image","Retry delay","Device information","Diagnostics","Update manager","Restart manager","Exit","Save current Taskbar layout","Scheduled join (optional)","Test screen / dialog locally"]
 
 def action(n):
     if n==1: watch()
@@ -495,7 +524,17 @@ def action(n):
     elif n==19:
         remember([p for p in names() if p in apps],True)
         return
-    else: raise ValueError("Choose 1-19")
+    elif n==20:
+        print("Current minutes:",opt.get("timer",0),"| 0 = OFF")
+        print("Resends each target even during play while Auto Rejoin is running.")
+        value=int(input("Minutes (10-1440, 0 off) > "))
+        if value and not 10<=value<=1440: raise ValueError("Invalid interval")
+        opt["timer"]=value
+        print("Saved",value,"minutes" if value else "OFF")
+    elif n==21:
+        check_images()
+        return
+    else: raise ValueError("Choose 1-21")
     write(CONF,cfg)
     write(OPT,opt)
 
@@ -513,7 +552,7 @@ def main():
             choice=input("Select > ").strip()
             if not choice: continue
             n=int(choice)
-            if ROOT is None and n in (1,2,3,4,5,6,9,12,19):
+            if ROOT is None and n in (1,2,3,4,5,6,9,12,19,21):
                 print("Checking Android permissions...",flush=True)
                 scan()
             action(n)
