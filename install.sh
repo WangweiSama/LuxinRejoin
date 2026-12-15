@@ -3,6 +3,9 @@ set -eu
 : "${PREFIX:?Run in Termux}"
 command -v python >/dev/null || pkg install -y python
 command -v curl >/dev/null || pkg install -y curl
+if ! python -c 'from PIL import Image' 2>/dev/null; then
+    pkg install -y python-pillow || echo 'Image mode unavailable. Process checks still work.'
+fi
 umask 077
 stage=$(mktemp -d "$PREFIX/bin/.luxin.XXXXXX")
 trap 'rm -f "$stage/app" "$stage/run"; rmdir "$stage"' EXIT
@@ -83,153 +86,289 @@ def match(im,ref):
     a=sample(im,ref["box"])
     return sum(abs(x-y) for x,y in zip(a,ref["pixels"]))/len(a)<8
 
-def save(cfg):
-    tmp=CONF.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cfg))
-    tmp.replace(CONF)
 
-def watch(cfg):
-    if not cfg:
-        return
-    failures={p:0 for p in cfg}
-    due={p:0 for p in cfg}
-    hits={p:0 for p in cfg}
-    healthy={p:0 for p in cfg}
-    interval=profile(len(cfg))[0]
-    print("Watching every",interval,"seconds. Ctrl+C to stop.")
+import sys, shutil, threading, queue, urllib.request
+from collections import defaultdict
+OPT=HOME/"options.json"
+opt={}
+cfg={}
+apps=set()
+stats=defaultdict(int)
+events=queue.Queue(8)
+worker=None
+notice=""
+
+def write(path,data):
+    tmp=path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data),encoding="utf8")
+    tmp.replace(path)
+
+def scan():
+    global ROOT,apps
+    ROOT=True
+    ROOT=probe("id -u")=="0"
+    apps=set(re.findall(r"^package:([a-zA-Z][\w.]+)$",probe("pm list packages"),re.M))
+
+def names():
+    return sorted(set(cfg)|{p for p in apps if "roblox" in p.lower()})
+
+def listing():
+    for i,p in enumerate(names(),1):
+        c=cfg.get(p,{})
+        s=c.get("input","")
+        print(f"{i:2} {p} {'?' if p not in apps else ''}")
+        print("   ID",c.get("uid","-"),"|",s if s.isdigit() else "Private" if s else "Unset",
+              "| Image" if "ref" in c else "", "| Attempts",stats[p])
+
+def pick():
+    listing()
+    n=input("App number / package > ").strip()
+    if n.isdigit() and 0<int(n)<=len(names()):
+        return names()[int(n)-1]
+    if re.fullmatch(r"[A-Za-z][\w]*(?:\.[A-Za-z0-9_]+)+",n):
+        return n
+    raise ValueError("Invalid package")
+
+def color(s,n=91):
+    return f"\033[1;{n}m{s}\033[0m" if sys.stdout.isatty() else s
+
+def header():
+    if sys.stdout.isatty(): print("\033[2J\033[H",end="")
+    if shutil.get_terminal_size().columns>=32:
+        print(color(" L    U   U X   X III N   N\n L    U   U  X X   I  NN  N\n L    U   U   X    I  N N N\n L    U   U  X X   I  N  NN\n LLLL  UUU  X   X III N   N"))
+    print(color(" LUXIN MANAGER  /  3.0",97))
+    print(" Root", "ON" if ROOT else "OFF"," | Mode",opt.get("mode","Auto"))
+    print(color("-"*30))
+
+def interval(n):
+    return {"Low":60,"Normal":20}.get(opt.get("mode"),profile(n)[0])
+
+def post_loop():
+    global notice
     while True:
+        url,msg=events.get()
+        if url!=opt.get("hook"): continue
         try:
-            running=processes()
+            req=urllib.request.Request(url,json.dumps({"content":msg,"allowed_mentions":{"parse":[]}}).encode(),
+                {"Content-Type":"application/json","User-Agent":"LuxinRejoin/3.0"})
+            with urllib.request.urlopen(req,timeout=5) as response:
+                notice="Discord HTTP "+str(response.status)
+        except Exception:
+            notice="Discord delivery failed"
+
+def notify(msg):
+    global worker
+    if not opt.get("hook"): return
+    if worker is None:
+        worker=threading.Thread(target=post_loop,daemon=True)
+        worker.start()
+    try: events.put_nowait((opt["hook"],msg))
+    except queue.Full: pass
+
+def watch():
+    active={p:c for p,c in cfg.items() if c.get("input")}
+    if not ROOT or not active or not set(active)<=apps:
+        print("Need root and installed targets. Check 6, 7 and 15.")
+        return
+    for c in active.values(): target(c["input"])
+    processes()
+    due=defaultdict(float)
+    failures=defaultdict(int)
+    last={}
+    good=defaultdict(int)
+    delay=opt.get("delay",90)
+    while True:
+        wait=interval(len(active))
+        header()
+        print("Checks every",wait,"s + launch time | Ctrl+C: menu")
+        if notice: print(notice)
+        try: running=processes()
         except ERRORS:
-            print("Process check failed; skipping cycle")
-            time.sleep(interval)
+            last.clear()
+            print("Process list unavailable. Paused.")
+            time.sleep(wait)
             continue
         im=None
-        if any("ref" in c and p in running for p,c in cfg.items()):
-            try:
-                im=screen()
+        if any("ref" in c and p in running and time.monotonic()>=due[p] for p,c in active.items()):
+            try: im=screen()
             except (ImportError,OSError,RuntimeError,subprocess.TimeoutExpired):
-                print("Screen unavailable; checking processes only")
-        for p,c in cfg.items():
-            if time.monotonic()<due[p]:
-                continue
-            bad=p not in running
-            if not bad and "ref" in c:
-                if im is None:
-                    hits[p]=0
-                    continue
-                bad=match(im,c["ref"])
-            if not bad:
-                hits[p]=0
-                healthy[p]+=1
-                if healthy[p]>=6:
-                    failures[p]=0
-                continue
-            healthy[p]=0
-            hits[p]+=1
-            if hits[p]<2:
-                continue
-            hits[p]=0
-            try:
-                launch(p,c)
-            except ERRORS:
-                print(p,"Launch failed")
-            due[p]=time.monotonic()+min(600,90*2**min(3,failures[p]))
-            failures[p]+=1
-            time.sleep(interval//3)
-        time.sleep(interval)
+                print("Image check unavailable. Check 15.")
+        for p,c in active.items():
+            now=time.monotonic()
+            reason=""
+            state="Running"
+            if now<due[p]:
+                state=f"Wait {int(due[p]-now)}s"
+            elif p not in running:
+                state="Closed"
+                if opt.get("crash",True): reason="Closed"
+            elif "ref" in c:
+                if im is None or list(im.size)!=c["ref"]["size"]:
+                    state="Image skipped"
+                elif match(im,c["ref"]):
+                    reason="Dialog"
+            if reason:
+                good[p]=0
+                state=reason+"?"
+                if last.get(p)==reason:
+                    stats[p]+=1
+                    try:
+                        launch(p,c)
+                        state="Requested"
+                    except ERRORS:
+                        state="Failed"
+                    notify(f"LUXIN | {p} | {reason} | {state} #{stats[p]}")
+                    due[p]=time.monotonic()+min(900,delay*2**min(5,failures[p]))
+                    failures[p]+=1
+                    reason=""
+                    time.sleep(max(6,wait//3))
+            elif state=="Running":
+                good[p]+=1
+                if good[p]>=6: failures[p]=0
+            last[p]=reason
+            print(p, color(state,97 if state=="Running" else 91), "#",stats[p],flush=True)
+        time.sleep(wait)
+
+def freeform():
+    if not ROOT:
+        print("Root required")
+        return
+    keys=("enable_freeform_support","force_resizable_activities")
+    old={k:probe("settings get global "+k) for k in keys}
+    print(old)
+    print("Device-wide. May need reboot. Arrange windows manually.")
+    choice=input("1 Enable both | 2 Restore saved values | Enter cancel > ")
+    if choice=="1":
+        if not all(v in ("0","1","null") for v in old.values()):
+            print("Cannot verify original settings")
+            return
+        opt.setdefault("original",old)
+        write(OPT,opt)
+        values=dict.fromkeys(keys,"1")
+    elif choice=="2" and "original" in opt:
+        values=opt["original"]
+    else: return
+    for k in keys:
+        v=values[k]
+        if v not in ("0","1","null"): raise ValueError("Invalid backup")
+        root("settings delete global "+k if v=="null" else "settings put global "+k+" "+v)
+        print(k,"OK" if probe("settings get global "+k)==v else "Not applied")
+
+def learn():
+    p=pick()
+    if p not in cfg: return
+    if input("1 Learn dialog | 2 Disable > ")=="2":
+        cfg[p].pop("ref",None)
+        return
+    if not ROOT: raise ValueError("Root required")
+    from PIL import Image
+    print("Show the disconnect dialog within 8s")
+    time.sleep(8)
+    im=screen()
+    print("Size",im.size)
+    x,y,r,b=map(int,input("Left top right bottom > ").split())
+    if not (0<=x<r<=im.width and 0<=y<b<=im.height): raise ValueError("Invalid crop")
+    box=[x,y,r,b]
+    pixels=sample(im,box)
+    if max(pixels)-min(pixels)<50: raise ValueError("Include text")
+    cfg[p]["ref"]=dict(size=list(im.size),box=box,pixels=pixels)
+
+MENU=["Start Auto Rejoin","User ID labels","Same game / server","Individual target","Clear settings","List / Test launch","Detect Roblox","Performance","Freeform settings","Discord webhook","Restart on crash","Disconnect image","Retry delay","Device information","Diagnostics","Update manager","Restart manager","Exit"]
+
+def action(n):
+    if n==1: watch()
+    elif n==2:
+        p=pick()
+        uid=input("User ID label only (digits) > ").strip()
+        if not re.fullmatch("[0-9]+",uid): raise ValueError("Digits required")
+        cfg.setdefault(p,{})["uid"]=uid
+    elif n in (3,4):
+        selected=[p for p in names() if p in apps] if n==3 else [pick()]
+        if not selected: raise ValueError("No apps found. Try 4 or 7.")
+        print(*selected,sep="\n")
+        if n==3 and input("Apply to these apps? [y/N] ").lower()!="y": return
+        s=getpass("Place ID / private URL (hidden) > ").strip()
+        target(s)
+        for p in selected: cfg.setdefault(p,{})["input"]=s
+    elif n==5:
+        if input("Type ALL to clear all app targets or Enter for one > ")=="ALL":
+            cfg.clear()
+        else:
+            p=pick()
+            if input("Remove "+p+"? [y/N] ").lower()=="y": cfg.pop(p,None)
+    elif n==6:
+        listing()
+        if input("Test launch? [y/N] ").lower()=="y":
+            p=pick()
+            if not cfg.get(p,{}).get("input"): raise ValueError("Set target first")
+            launch(p,cfg[p])
+    elif n==7:
+        scan()
+        listing()
+    elif n==8:
+        opt["mode"]={"1":"Auto","2":"Low","3":"Normal"}[input("1 Auto | 2 Low 60s | 3 Normal 20s > ")]
+    elif n==9: freeform()
+    elif n==10:
+        print("ON" if opt.get("hook") else "OFF","| Sends package, reason, attempt and request status to Discord.")
+        s=getpass("Discord webhook URL or OFF > ").strip()
+        if s.upper()=="OFF": opt.pop("hook",None)
+        elif re.fullmatch(r"https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9._-]+",s): opt["hook"]=s
+        else: raise ValueError("Invalid Discord URL")
+    elif n==11:
+        print("Restart closed apps:",opt.get("crash",True))
+        opt["crash"]={"1":True,"2":False}[input("1 On | 2 Off > ")]
+    elif n==12: learn()
+    elif n==13:
+        print("Current:",opt.get("delay",90))
+        d=int(input("Retry seconds (30-600) > "))
+        if not 30<=d<=600: raise ValueError("Out of range")
+        opt["delay"]=d
+    elif n in (14,15):
+        scan()
+        _,mem,cpu=profile(len(cfg))
+        print("Android",probe("getprop ro.build.version.release"),probe("wm size"))
+        print("Available MB",mem or "?", "CPU",cpu,"Root",ROOT,"Packages",len(apps))
+        if n==15:
+            print("Not visible:",sorted(set(cfg)-apps))
+            try: print("Processes:",len(processes()))
+            except ERRORS: print("Process check unavailable")
+            if ROOT:
+                try: print("Screenshot:",screen().size)
+                except (ImportError,OSError,RuntimeError,subprocess.TimeoutExpired):
+                    print("Capture unavailable or Pillow missing")
+    elif n in (16,17):
+        if n==16 and subprocess.call(["luxin","update"])!=0:
+            print("Update failed")
+            return
+        os.execv(sys.executable,[sys.executable,__file__])
+    elif n==18: raise SystemExit
+    else: raise ValueError("Choose 1-18")
+    write(CONF,cfg)
+    write(OPT,opt)
 
 def main():
     os.umask(0o077)
     HOME.mkdir(exist_ok=True)
-    lock=(HOME/"lock").open("w")
+    lock=(HOME/"lock").open("a")
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    global ROOT
-    ROOT=True
-    ROOT=probe("id -u")=="0"
-    apps=set(re.findall(r"^package:([A-Za-z0-9_.]+)$",probe("pm list packages"),re.M))
-    cfg=json.loads(CONF.read_text()) if CONF.exists() else {}
+    for path,d in ((CONF,cfg),(OPT,opt)):
+        if path.exists(): d.update(json.loads(path.read_text()))
+    scan()
     while True:
-        interval,mem,cpus=profile(len(cfg))
-        print("LUXIN 2 | Root:",ROOT,"| Available MB:",mem or "?","| CPUs:",cpus,"| Interval:",interval,"s")
-        if not ROOT: print("Manual launch only. Android may restrict links.")
-        names=sorted(set(cfg)|{p for p in apps if "roblox" in p.lower()})
-        for i,p in enumerate(names,1):
-            c=cfg.get(p,{})
-            print(i,p, ("Public" if c["input"].isdigit() else "Private") if c else "-", "Image" if "ref" in c else "")
-        op=input("1 Setup | 2 Test | 3 Monitor | 4 Learn disconnect | 5 Disable image | 6 Remove | 7 Diagnose | 8 Setup all | 0 Exit > ").strip()
-        if op=="0": return
-        if op=="3":
-            if not ROOT or not cfg or not set(cfg)<=apps:
-                print("Monitor requires root, setup and verified packages. See 7.")
-                continue
-            try: processes()
-            except ERRORS:
-                print("Cannot verify processes; monitoring disabled.")
-                continue
-            watch(cfg)
-            continue
-        if op=="7":
-            print("Android:",probe("getprop ro.build.version.release") or "?","|",probe("wm size") or "Size unknown")
-            print("Configured but not visible:", sorted(set(cfg)-apps))
-            try: print("Process list readable:",bool(processes()))
-            except ERRORS: print("Process list restricted")
-            if ROOT:
-                try: print("Screen capture:",screen().size)
-                except (OSError,RuntimeError,subprocess.TimeoutExpired,ImportError): print("Screen unavailable or Pillow missing")
-            continue
-        if op=="8":
-            selected=[p for p in names if p in apps and "roblox" in p.lower()]
-            if selected and input("Apply to "+", ".join(selected)+"? [y/N] ").lower()=="y":
-                s=getpass("Place ID or private URL > ").strip()
-                try: target(s)
-                except ValueError as e:
-                    print(e)
-                    continue
-                for p in selected: cfg.setdefault(p,{})["input"]=s
-                save(cfg)
-            continue
-        n=input("App number or exact package > ").strip()
-        p=names[int(n)-1] if n.isdigit() and 0<int(n)<=len(names) else n
-        if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+",p): continue
-        if op=="1":
-            s=getpass("Place ID or private URL (hidden) > ").strip()
-            try: target(s)
-            except ValueError as e:
-                print(e)
-                continue
-            cfg[p]={"input":s}
-        elif p not in cfg: continue
-        elif op=="2":
-            try: launch(p,cfg[p])
-            except ERRORS: print("Launch failed. Check app and link support.")
-        elif op=="4":
-            if not ROOT: continue
-            print("Show the disconnected dialog within 8 seconds.")
-            time.sleep(8)
-            im=screen()
-            print("Screen width, height:",im.size)
-            x,y,r,b=map(int,input("Dialog crop: left top right bottom > ").split())
-            if not (0<=x<r<=im.width and 0<=y<b<=im.height): continue
-            box=[x,y,r,b]
-            pixels=sample(im,box)
-            if max(pixels)-min(pixels)<50:
-                print("Select a region including contrasting text")
-                continue
-            cfg[p]["ref"]=dict(size=list(im.size),box=box,pixels=pixels)
-        elif op=="5": cfg[p].pop("ref",None)
-        elif op=="6": del cfg[p]
-        save(cfg)
+        header()
+        for i,title in enumerate(MENU,1): print(color(f"{i:2}"),title)
+        try: action(int(input("Select > ")))
+        except KeyboardInterrupt: continue
+        except ImportError: print("Run pkg install python-pillow")
+        except (ValueError,KeyError): print("Invalid input. Check selection, ID or link.")
+        except ERRORS: print("Operation failed. Check 15 and device permissions.")
+        input("Enter to return ")
 
 if __name__=="__main__":
     try: main()
-    except KeyboardInterrupt: print("Stopped")
     except BlockingIOError: print("Already running")
-    except subprocess.TimeoutExpired: print("Root command timed out")
-    except ImportError: print("Install Pillow for image checks")
-    except (ValueError,RuntimeError,OSError) as e: print(e)
-
-
+    except (EOFError,KeyboardInterrupt): pass
+    except (ValueError,OSError): print("Check ~/.luxin files and permissions")
 
 PYTHON
 python -c 'import sys; compile(open(sys.argv[1]).read(),"luxin","exec")' "$stage/app"
@@ -243,9 +382,10 @@ if [[ ${1:-} == update ]]; then
     bash -n "$tmp" && bash "$tmp"
     exit $?
 fi
-exec python "$PREFIX/bin/luxin.py"
+python "$PREFIX/bin/luxin.py"
 LAUNCH
 chmod 700 "$stage/run"
 mv "$stage/app" "$PREFIX/bin/luxin.py"
 mv "$stage/run" "$PREFIX/bin/luxin"
 echo 'Installed. Run luxin or luxin update.'
+
